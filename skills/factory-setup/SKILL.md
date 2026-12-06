@@ -97,6 +97,14 @@ export FACTORY_GITHUB_TOKEN='…'  CLAUDE_CODE_OAUTH_TOKEN='…'
 
 `rotate-secrets` only reaches repositories with the `factory` topic, so the topic must be set first. It skips a secret a repository already has, so it never overwrites another repository's secrets. If the user means to replace a token (expired, or the wrong one), give `rotate-secrets --force NAME` for that secret instead.
 
+Once the user has edited the token's repository access, suggest they run, in the same shell:
+
+```bash
+"$FACTORY_DIR/scripts/factory" token-check
+```
+
+It reports each topic repository and session archive the token can't reach (`MISSING`, with the settings link) and fails if the token reaches the factory. GitHub has no API for a token's repository access, so fixing a `MISSING` line is always the user's job. It checks access, not permission levels. `rotate-secrets` runs the same check first when `FACTORY_GITHUB_TOKEN` is exported.
+
 ## 8. Verify and hand off
 
 1. `factory doctor`: everything `ok` except secrets the user hasn't set yet, which you list.

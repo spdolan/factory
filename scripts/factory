@@ -48,6 +48,20 @@
 #       exported secrets are still set where missing. --dry-run lists, per secret and
 #       repository, what it would set (missing), rotate (--force) or skip, and sets nothing.
 #       The last line counts each.
+#       When FACTORY_GITHUB_TOKEN is exported it first runs token-check and warns about each
+#       repository the token can't reach (it still sets the secrets; with --dry-run too).
+#
+#   factory token-check [--owner OWNER]
+#       Checks that FACTORY_GITHUB_TOKEN, read only from the environment, reaches every
+#       repository OWNER owns that has the `factory` topic and each one's session archive
+#       (sessions.archive in its .github/factory/config.yml on the default branch), and that
+#       it can't reach the factory itself. Discovery uses your gh login; only the access checks
+#       use the token, passed to gh in its environment, never on a command line, never printed
+#       or stored. Prints ok or MISSING per repository. GitHub has no API to change a token's
+#       repository access: add a missing repository by hand under Repository access at
+#       https://github.com/settings/personal-access-tokens. It checks access only, not each
+#       permission's level: write access can't be verified without writing. Exits non-zero on
+#       any problem.
 #
 #   factory protect [--repo OWNER/NAME] [--release-app APP_ID]
 #       Run inside the factory. Creates or updates its rulesets: main changes only through
@@ -690,7 +704,7 @@ cmd_doctor() {
     if [ "$(visibility "$repo")" = PUBLIC ] && ! grep -qx FACTORY_ARCHIVE_KEY <<<"$secrets"; then
       bad "secret FACTORY_ARCHIVE_KEY: $repo is public, so its transcripts aren't kept without it (run records still are)"
     fi
-    echo "         FACTORY_GITHUB_TOKEN needs Contents: read and write on $archive; doctor can't check a token's scopes"
+    echo "         FACTORY_GITHUB_TOKEN needs Contents: read and write on $archive; doctor can't see the token (export it and run 'factory token-check')"
   fi
 
   # Default-branch ruleset, when asked for.
@@ -710,6 +724,143 @@ cmd_doctor() {
     exit 1
   fi
   echo "All good."
+}
+
+# ---- token-check ----------------------------------------------------------------------
+
+TOKEN_SETTINGS_URL="https://github.com/settings/personal-access-tokens"
+
+# consumer_repos OWNER: OWNER's repositories with the topic, one per line, sorted (your gh login).
+consumer_repos() { gh repo list "$1" --topic "$TOPIC" --limit 1000 --json nameWithOwner -q '.[].nameWithOwner' | sort; }
+
+# archive_of REPO: sessions.archive from REPO's config.yml on its default branch (your gh login),
+# or nothing when it has none.
+archive_of() {
+  local tmp out=""
+  tmp="$(mktemp)"
+  if gh api "repos/$1/contents/.github/factory/config.yml" -H "Accept: application/vnd.github.raw" > "$tmp" 2>/dev/null; then
+    out="$(py "$FACTORY_DIR/runner/plan.py" config-value "$tmp" sessions.archive 2>/dev/null || true)"
+  fi
+  rm -f "$tmp"
+  printf '%s' "$out"
+}
+
+# token_api ARGS…: gh api with FACTORY_GITHUB_TOKEN in gh's environment only, never on its
+# command line. Prints the response, or gh's error on failure.
+token_api() { GH_TOKEN="$FACTORY_GITHUB_TOKEN" gh api "$@" 2>&1; }
+
+# token_reach REPO: whether FACTORY_GITHUB_TOKEN reaches REPO: yes, no, badtoken, or
+# "error <message>". A repository outside a fine-grained token's access answers 404. Anyone can
+# read a public repository, so there a 200 says nothing; listing its collaborators needs push
+# access and the repository in the token's access, so that decides it.
+token_reach() {
+  local out
+  if out="$(token_api "repos/$1" --jq .private)"; then
+    [ "$out" != true ] || { echo yes; return 0; }
+    if out="$(token_api "repos/$1/collaborators?per_page=1" --silent)"; then echo yes; return 0; fi
+    case "$out" in
+      *"HTTP 401"*) echo badtoken ;;
+      *"HTTP 403"*|*"HTTP 404"*) echo no ;;
+      *) echo "error $(head -1 <<<"$out")" ;;
+    esac
+    return 0
+  fi
+  case "$out" in
+    *"HTTP 401"*) echo badtoken ;;
+    *"HTTP 404"*) echo no ;;
+    *) echo "error $(head -1 <<<"$out")" ;;
+  esac
+}
+
+# token_check REPOS: check FACTORY_GITHUB_TOKEN against the consumers in REPOS (one per line),
+# each one's session archive, and the factory. Prints a line each; sets TC_PROBLEMS and
+# TC_MISSING (the repositories it can't reach, one per line).
+TC_PROBLEMS=0
+TC_MISSING=""
+token_check() {
+  local repos="$1" self r a res targets="" role
+  TC_PROBLEMS=0 TC_MISSING=""
+  self="$(factory_repo)"
+  while IFS= read -r r; do
+    [ -n "$r" ] && [ "$r" != "$self" ] || continue
+    targets+="$r consumer"$'\n'
+  done <<<"$repos"
+  while IFS= read -r r; do
+    [ -n "$r" ] && [ "$r" != "$self" ] || continue
+    a="$(archive_of "$r")"
+    [ -n "$a" ] || continue
+    if [ "$a" = "$self" ]; then
+      printf '%-8s %s\n' PROBLEM "$r's sessions.archive is the factory itself; runs must not write there"
+      TC_PROBLEMS=$((TC_PROBLEMS + 1))
+      continue
+    fi
+    grep -qiF -- "$a " <<<"$targets" || targets+="$a archive"$'\n'
+  done <<<"$repos"
+
+  while read -r r role; do
+    [ -n "$r" ] || continue
+    res="$(token_reach "$r")"
+    case "$res" in
+      yes) printf '%-8s %s\n' ok "$r$( [ "$role" = archive ] && echo ' (session archive)')" ;;
+      no)
+        printf '%-8s %s\n' MISSING "$r$( [ "$role" = archive ] && echo ' (session archive)'): not in the token's repository access"
+        TC_PROBLEMS=$((TC_PROBLEMS + 1)); TC_MISSING+="$r"$'\n' ;;
+      badtoken)
+        printf '%-8s %s\n' PROBLEM "GitHub rejects FACTORY_GITHUB_TOKEN (HTTP 401): it is expired, revoked or mistyped"
+        TC_PROBLEMS=$((TC_PROBLEMS + 1))
+        return 0 ;;
+      *)
+        printf '%-8s %s\n' error "$r: can't check (${res#error })"
+        TC_PROBLEMS=$((TC_PROBLEMS + 1)) ;;
+    esac
+  done <<<"$targets"
+
+  if [ -z "$self" ]; then
+    printf '%-8s %s\n' error "can't tell the factory's owner/name (its checkout has no origin remote), so can't check the token doesn't reach it"
+    TC_PROBLEMS=$((TC_PROBLEMS + 1))
+  else
+    res="$(token_reach "$self")"
+    case "$res" in
+      no) printf '%-8s %s\n' ok "can't reach the factory $self (as it should not)" ;;
+      yes)
+        printf '%-8s %s\n' PROBLEM "the token reaches the factory $self: agents hold this token, so remove the factory from its repository access"
+        TC_PROBLEMS=$((TC_PROBLEMS + 1)) ;;
+      badtoken) ;;
+      *)
+        printf '%-8s %s\n' error "$self (the factory): can't check (${res#error })"
+        TC_PROBLEMS=$((TC_PROBLEMS + 1)) ;;
+    esac
+  fi
+
+  if [ -n "$TC_MISSING" ]; then
+    echo "Add each MISSING repository to FACTORY_GITHUB_TOKEN under Repository access at $TOKEN_SETTINGS_URL"
+    echo "(GitHub has no API for a token's repository access, so this is done by hand). Without it, agent PRs there don't trigger CI or review."
+  fi
+}
+
+cmd_token_check() {
+  local owner=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --owner) owner="${2:?--owner needs a value}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "token-check: unknown option $1 (the token is read from FACTORY_GITHUB_TOKEN only)" ;;
+    esac
+    shift
+  done
+  [ -n "${FACTORY_GITHUB_TOKEN:-}" ] || die "export FACTORY_GITHUB_TOKEN first; token-check reads it from the environment only"
+  need_gh
+  [ -n "$owner" ] || owner="$(gh api user -q .login)"
+  local repos
+  repos="$(consumer_repos "$owner")"
+  [ -n "$repos" ] || die "no repositories of $owner have the '$TOPIC' topic; run 'factory doctor --fix' in each consumer"
+  echo "Checking FACTORY_GITHUB_TOKEN's repository access (access only, not each permission's level: write can't be verified without writing)"
+  token_check "$repos"
+  if [ "$TC_PROBLEMS" -gt 0 ]; then
+    echo "$TC_PROBLEMS problem(s)."
+    exit 1
+  fi
+  echo "All good. A consumer missing from this list lacks the '$TOPIC' topic."
 }
 
 cmd_rotate_secrets() {
@@ -751,9 +902,20 @@ cmd_rotate_secrets() {
   fi
 
   local repos self
-  repos="$(gh repo list "$owner" --topic "$TOPIC" --limit 1000 --json nameWithOwner -q '.[].nameWithOwner' | sort)"
+  repos="$(consumer_repos "$owner")"
   [ -n "$repos" ] || die "no repositories of $owner have the '$TOPIC' topic; run 'factory doctor --fix' in each consumer"
   self="$(factory_repo)"
+
+  # Preflight: a FACTORY_GITHUB_TOKEN secret on a repository outside the token's access is set
+  # but useless. Read-only, so it runs with --dry-run too; it warns and goes on.
+  if [ -n "${FACTORY_GITHUB_TOKEN:-}" ]; then
+    echo "Checking FACTORY_GITHUB_TOKEN's repository access first (factory token-check):"
+    token_check "$repos"
+    if [ "$TC_PROBLEMS" -gt 0 ]; then
+      echo "warning  FACTORY_GITHUB_TOKEN has $TC_PROBLEMS problem(s) above; secrets are $( [ "$dry_run" = true ] && echo 'still listed' || echo 'still set'), but agent PRs in a repository the token can't reach won't trigger CI until you fix its repository access" >&2
+    fi
+    echo
+  fi
 
   # Counters: repositories seen, repositories with a change, failed; secrets set, rotated, skipped.
   local r count=0 changed=0 failed=0 n_set=0 n_rot=0 n_skip=0 existing repo_changed forcing verb
@@ -925,7 +1087,8 @@ case "${1:-}" in
   install) shift; cmd_install "$@" ;;
   update) shift; cmd_update "$@" ;;
   rotate-secrets) shift; cmd_rotate_secrets "$@" ;;
+  token-check) shift; cmd_token_check "$@" ;;
   protect) shift; cmd_protect "$@" ;;
   -h|--help|help|"") usage ;;
-  *) die "unknown command '$1' (doctor, install, update, rotate-secrets, protect, tracker, skills, materialize)" ;;
+  *) die "unknown command '$1' (doctor, install, update, rotate-secrets, token-check, protect, tracker, skills, materialize)" ;;
 esac

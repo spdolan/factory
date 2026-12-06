@@ -33,6 +33,8 @@ One fine-grained personal access token covers every repository the factory runs 
    Leave **Workflows** off, so agents can't push changes to `.github/workflows/`.
 5. Copy the token.
 
+GitHub has no API to create a fine-grained token or change its repository access, so adding a new repository to it stays a manual step, and the one most often missed: agent PRs there then silently fail to trigger CI. `factory token-check` (§2) finds the repositories it can't reach.
+
 Actions run with this token are attributed to you. Unlike `GITHUB_TOKEN`, it triggers CI and review on agent PRs.
 
 ### FACTORY_READ_TOKEN (only while the factory is private)
@@ -95,6 +97,14 @@ export CLAUDE_CODE_OAUTH_TOKEN='<the new token>'
 ~/code/factory/scripts/factory rotate-secrets --force CLAUDE_CODE_OAUTH_TOKEN --dry-run
 ~/code/factory/scripts/factory rotate-secrets --force CLAUDE_CODE_OAUTH_TOKEN
 ```
+
+Check that `FACTORY_GITHUB_TOKEN` reaches every repository that needs it:
+
+```bash
+~/code/factory/scripts/factory token-check   # reads the exported FACTORY_GITHUB_TOKEN; --owner like rotate-secrets
+```
+
+It checks every repository with the topic, each one's `sessions.archive` (read from its `config.yml` on the default branch), and that the token does **not** reach the factory. It finds the repositories with your `gh` login and passes the token to `gh` only in its environment, never on a command line, and never prints or stores it. For each repository it prints `ok` or `MISSING`; add a missing one by hand under **Repository access** at <https://github.com/settings/personal-access-tokens>, because GitHub has no API for a token's repository access. It checks access only, not each permission's level: write access can't be verified without writing. It exits non-zero on any problem. `rotate-secrets` runs the same check first whenever `FACTORY_GITHUB_TOKEN` is exported, warns about each repository the token can't reach, and still sets the secrets.
 
 ### Settings: `config.yml`
 
@@ -207,7 +217,7 @@ The `session-archive` flag keeps each Actions run's redacted transcript and a sh
 
    Stubs installed before this key existed don't pass it; `factory update` regenerates them.
 
-`factory doctor` checks that the archive is private, has the same owner, and has no reader who can't read the repository, and that a public repository has the key. It can't see the token's scopes.
+`factory doctor` checks that the archive is private, has the same owner, and has no reader who can't read the repository, and that a public repository has the key. It never sees the token; `factory token-check` checks the token reaches the archive (access only, not the permission level).
 
 Each run's summary says what was archived and what redaction removed, by kind and count. The redaction removes the run's own secrets, in plain and the encodings git uses, and common token and key patterns. It is a filter, not a guarantee: read a few transcripts in the archive after turning it on. If a secret gets through, rotate it, then delete and recreate the archive repository, because it stays in git history.
 
