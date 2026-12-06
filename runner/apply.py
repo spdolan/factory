@@ -28,6 +28,9 @@ from common import FactoryError, gh, load_pipeline, main_guard  # noqa: E402
 
 PROTECTED = (".github/workflows/",)
 ALLOWED_KINDS = ("proposed", "maintenance")
+SPEC_FILES = ("PRODUCT.md", "TECH.md", "PRIOR_ART.md")
+REPLY_MARKER = "<!-- factory:spec-revise reply -->"
+MAX_REPLY = 4000
 
 
 # --- pure decisions (tested) --------------------------------------------------------------------
@@ -66,6 +69,35 @@ def patch_problems(files: list[str], allowed_prefixes: list[str] | None) -> list
         problems += [f"{f}: this stage may only change {', '.join(allowed_prefixes)}"
                      for f in files if not any(f.startswith(p) for p in allowed_prefixes)]
     return problems
+
+
+def spec_dirs(pr_files: list[str]) -> list[str]:
+    """The directories a specs PR keeps its spec files in: those holding a PRODUCT.md, TECH.md or
+    PRIOR_ART.md the PR adds or changes. A revision may change files only under these."""
+    return sorted({f.rsplit("/", 1)[0] + "/" for f in pr_files if "/" in f and f.rsplit("/", 1)[1] in SPEC_FILES})
+
+
+def revision_problems(files: list[str], dirs: list[str]) -> list[str]:
+    if not dirs:
+        return ["the pull request changes no PRODUCT.md, TECH.md or PRIOR_ART.md, so it isn't a specs PR"]
+    return patch_problems(files, dirs)
+
+
+def replies_to_post(replies, comment_ids: set) -> tuple[list[tuple[int, str]], list[str]]:
+    """The agent's replies that answer a comment on this PR, each at most once, marked as the factory's.
+    Returns (replies, problems); a reply to anything else is dropped and reported, never posted."""
+    out, problems, seen = [], [], set()
+    for r in replies or []:
+        cid = r.get("comment_id") if isinstance(r, dict) else None
+        body = str((r or {}).get("body") or "").strip() if isinstance(r, dict) else ""
+        if not isinstance(cid, int) or isinstance(cid, bool) or cid not in comment_ids:
+            problems.append(f"dropped a reply to {cid!r}: not a review comment on this pull request")
+        elif cid in seen:
+            problems.append(f"dropped a second reply to comment {cid}")
+        elif body:
+            seen.add(cid)
+            out.append((cid, body[:MAX_REPLY] + f"\n\n{REPLY_MARKER}"))
+    return out, problems
 
 
 def item_labels_for_create(labels: list, pipeline: dict) -> list:
@@ -145,6 +177,11 @@ class Apply:
         gh("workflow", "run", f"factory-{stage}.yml", "--repo", self.repo, "-f", f"issue_number={issue}", token=self.write_token)
         print(f"dispatched factory-{stage}.yml for #{issue}")
 
+    def dispatch_revision(self, pr: int):
+        gh("workflow", "run", "factory-spec-revise.yml", "--repo", self.repo, "-f", f"pr_number={pr}", "-f", "source=review",
+           token=self.write_token)
+        print(f"dispatched factory-spec-revise.yml for #{pr}")
+
     # triage
     def op_set_state(self):
         if self.plan["output"]["kind"] == "structured":
@@ -189,6 +226,11 @@ class Apply:
             for note in self.notes:
                 body += f"\n\n_{note}_"
             body += f"\n\n_[Run]({self.run_url})_\n"
+            if self.result.get("skipped"):
+                print(body)
+                return
+            if self.plan["output"].get("marker"):
+                body += f"<!-- {self.plan['output']['marker']} -->\n"
         if not self.item:
             print(body)
             return
@@ -254,6 +296,104 @@ class Apply:
         subprocess.run(["python3", ".claude/skills/review-pr/scripts/publish_review.py", "--review-json",
                         str(self.result_dir / "review.json"), "--diff", str(inputs / "pr_diff.txt"), "--repo", self.repo,
                         "--pr", str(n), "--commit-id", cur["head"]["sha"]], check=True)
+
+    def op_request_revision(self):
+        """review, with the spec-revise flag: a review that requests changes on a specs PR starts
+        spec-revise. Its own review was posted with GITHUB_TOKEN, which starts no workflow, so this
+        dispatches it. A failure here leaves the review as it is."""
+        review = json.loads((self.result_dir / "review.json").read_text())
+        if str(review.get("verdict") or "").upper() != "REJECT":
+            print("the review didn't request changes")
+            return
+        if self.plan["autonomy"]["policy"] == "off":
+            print("autonomy is off: spec-revise only runs when a person dispatches it")
+            return
+        st = self.pipeline["stages"]["spec-revise"]
+        try:
+            pr = json.loads(gh("api", f"repos/{self.repo}/pulls/{self.item}"))
+            head = pr["head"]["ref"]
+            if not any(head.startswith(p) for p in st["eligible"]["head_prefixes"]) or \
+                    ((pr["head"].get("repo") or {}).get("full_name") or "").lower() != self.repo.lower():
+                print(f"{head} isn't a specs branch in this repository")
+                return
+            self.dispatch_revision(self.item)
+        except FactoryError as exc:
+            print(f"::warning::Couldn't start spec-revise for #{self.item} (does the repository have the "
+                  f"factory-spec-revise.yml stub? Run `factory update`): {self.redact(str(exc))[:300]}")
+
+    # spec-revise
+    def op_relay(self):
+        """A person requested changes: run the stage again from workflow_dispatch, so the agent always
+        starts from the default branch's checkout and the same context, whatever the event."""
+        self.dispatch_revision(self.item)
+
+    def op_hand_off(self):
+        r = self.plan["rounds"]
+        self.t.gate(self.item, "awaiting")
+        body = (f"The factory has revised this specs PR {r['done']} time(s), its limit (`stages.spec-revise.max_rounds`: "
+                f"{r['max']}), and leaves the rest to a person. It added `{self.pipeline['gate']['awaiting']}`; while that "
+                "label is on, reviews don't start another round.\n\nTo run one more round anyway: "
+                f"`gh workflow run factory-spec-revise.yml -f pr_number={self.item}`.\n\n_[Run]({self.run_url})_\n")
+        self.t.comment(self.item, self.comment_file(body))
+        print(f"#{self.item}: handed to a person after {r['done']} round(s)")
+
+    def op_push_revision(self):
+        """Push the agent's commits onto the PR's own branch: fast-forward only, only if nobody pushed
+        since the run started, and only under the PR's spec directories."""
+        r = self.result
+        if r.get("outcome") != "pr":
+            print(f"outcome {r.get('outcome')}: nothing to push")
+            return
+        cur = json.loads(gh("api", f"repos/{self.repo}/pulls/{self.item}"))
+        branch = cur["head"]["ref"]
+        if r["branch"] != branch:
+            raise FactoryError(f"the agent committed on {r['branch']!r}, not the PR's branch {branch!r}")
+        if ((cur["head"].get("repo") or {}).get("full_name") or "").lower() != self.repo.lower():
+            raise FactoryError("the PR's branch is in another repository")
+        if cur["state"] != "open":
+            raise FactoryError("the PR was closed during the run")
+        if cur["head"]["sha"] != self.plan["pr"]["head_sha"]:
+            raise FactoryError("someone pushed to the PR during the run; refusing to revise a stale head "
+                               "(the next review starts another round)")
+        head = self.plan["pr"]["head_sha"]
+        bundle = self.result_dir / "patch.bundle"
+        subprocess.run(["git", "bundle", "verify", str(bundle)], check=True, capture_output=True)
+        subprocess.run(["git", "fetch", "--quiet", str(bundle), f"refs/heads/{branch}:refs/factory/patch"], check=True)
+        if subprocess.run(["git", "merge-base", "--is-ancestor", head, "refs/factory/patch"]).returncode != 0:
+            raise FactoryError("the revision doesn't build on the PR's head; apply only fast-forwards")
+        files = subprocess.run(["git", "diff", "--name-only", head, "refs/factory/patch"], check=True,
+                               capture_output=True, text=True).stdout.split()
+        pr_files = gh("api", "--paginate", f"repos/{self.repo}/pulls/{self.item}/files?per_page=100",
+                      "--jq", ".[].filename").split()
+        problems = revision_problems(files, spec_dirs(pr_files))
+        if problems:
+            raise FactoryError("refusing the revision:\n  " + "\n  ".join(problems))
+        url = f"{self.server}/{self.repo}.git"
+        auth = base64.b64encode(f"x-access-token:{self.write_token}".encode()).decode()
+        git = ["git", "-c", f"http.{self.server}/.extraheader=AUTHORIZATION: basic {auth}"]
+        # No force: the remote refuses anything but a fast-forward of the head checked above.
+        push = subprocess.run([*git, "push", "--quiet", url, f"refs/factory/patch:refs/heads/{branch}"],
+                              capture_output=True, text=True)
+        if push.returncode != 0:
+            raise FactoryError(f"git push {branch} failed: {push.stderr.strip()[-500:]}")
+        self.pushed = branch
+        if self.write_token == os.environ.get("GH_TOKEN"):
+            self.notes.append("Pushed with the run's GITHUB_TOKEN (no FACTORY_GITHUB_TOKEN), so review won't run on the "
+                              "revision by itself: dispatch it, or push.")
+        print(f"pushed {len(files)} file(s) to {branch}")
+
+    def op_reply_review(self):
+        if self.result.get("skipped"):
+            return
+        ids = {int(x) for x in gh("api", "--paginate", f"repos/{self.repo}/pulls/{self.item}/comments?per_page=100",
+                                  "--jq", ".[].id").split()}
+        replies, problems = replies_to_post(self.result.get("replies"), ids)
+        for p in problems:
+            print(f"::warning::{p}")
+        for cid, body in replies:
+            gh("api", "--method", "POST", f"repos/{self.repo}/pulls/{self.item}/comments/{cid}/replies",
+               "-f", f"body={body}")
+        print(f"replied to {len(replies)} comment(s)")
 
     # bet intake and dependency releases
     def op_create_items(self):

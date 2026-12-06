@@ -26,8 +26,13 @@ BASE = {
     "repository": "acme/app", "server_url": "https://github.com", "run_id": "99",
     "factory": {"repo": "acme/factory", "sha": "a" * 40, "ref": "refs/tags/v0.2", "release": "v0.2.0"},
     "tags": {"v0.2": "a" * 40, "v0.2.0": "a" * 40},
-    "config": {"features": {"off": ["spec-auto-advance", "skill-sources", "session-archive"]}},
+    "config": {"features": {"off": ["spec-auto-advance", "skill-sources", "session-archive", "spec-revise"]}},
 }
+REVISE = {"features": {"on": ["spec-revise"], "off": ["spec-auto-advance", "skill-sources", "session-archive"]}}
+SPEC_PR = {"number": 5, "labels": [], "state": "open", "draft": False, "head_ref": "spec/gh-4-dark-mode", "same_repo": True,
+           "revisions": 1, "base_sha": "1" * 40, "head_sha": "2" * 40, "changed_lines": 80}
+REVIEWED = {"action": "submitted", "review": {"state": "changes_requested", "author_association": "OWNER"},
+            "pull_request": {"number": 5}}
 PR = {"number": 3, "labels": [], "state": "open", "draft": False, "head_ref": "feat/x",
       "base_sha": "1" * 40, "head_sha": "2" * 40, "changed_lines": 120}
 
@@ -44,10 +49,10 @@ CASES = {
                              item={"number": 7, "labels": ["ready-to-spec", "factory:local"]}),
     "implement-autonomous-verify": dict(stage="implement", event_name="workflow_dispatch", params={"issue_number": 7},
                                         item={"number": 7, "labels": ["ready-to-implement", "factory:agent"]},
-                                        config={"verify": True, "features": {"off": ["spec-auto-advance", "skill-sources", "session-archive"]}}),
+                                        config={"verify": True, "features": {"off": ["spec-auto-advance", "skill-sources", "session-archive", "spec-revise"]}}),
     "implement-config-local": dict(stage="implement", event_name="issues", event={"action": "labeled", "label": {"name": "ready-to-implement"}},
                                    item={"number": 8, "labels": ["ready-to-implement"]},
-                                   config={"stages": {"implement": {"runtime": "local"}}, "features": {"off": ["spec-auto-advance", "skill-sources", "session-archive"]}}),
+                                   config={"stages": {"implement": {"runtime": "local"}}, "features": {"off": ["spec-auto-advance", "skill-sources", "session-archive", "spec-revise"]}}),
     "implement-wrong-label": dict(stage="implement", event_name="issues", event={"action": "labeled", "label": {"name": "factory:approved"}},
                                   item={"number": 8, "labels": ["ready-to-spec", "factory:approved"]}),
     "review-small": dict(stage="review", event_name="pull_request_target", event={"action": "opened"}, item=PR),
@@ -68,6 +73,13 @@ CASES = {
     "review-archive": dict(stage="review", event_name="pull_request_target", event={"action": "opened"}, item=PR, private=True,
                            config={"features": {"on": ["session-archive"], "off": ["spec-auto-advance"]},
                                    "sessions": {"archive": "acme/factory-sessions"}}),
+    "spec-revise-dispatched": dict(stage="spec-revise", event_name="workflow_dispatch", params={"pr_number": 5, "source": "review"},
+                                   item=SPEC_PR, config=REVISE),
+    "spec-revise-reviewed": dict(stage="spec-revise", event_name="pull_request_review", event=REVIEWED, item=SPEC_PR, config=REVISE),
+    "spec-revise-exhausted": dict(stage="spec-revise", event_name="workflow_dispatch", params={"pr_number": 5, "source": "review"},
+                                  item=dict(SPEC_PR, revisions=3), config=REVISE),
+    "review-spec-revise": dict(stage="review", event_name="pull_request_target", event={"action": "opened"},
+                               item=dict(SPEC_PR, changed_lines=900), config=REVISE),
     "update-newer-line": dict(stage="triage", event_name="workflow_dispatch", params={"issue_number": 7}, item={"number": 7, "labels": []},
                               tags={"v0.2": "a" * 40, "v0.2.0": "a" * 40, "v0.3": "b" * 40, "v0.3.0": "b" * 40}),
 }
@@ -190,6 +202,116 @@ class Resolution(unittest.TestCase):
             plan.render_prompt("hi {{nope}}", {}, "t")
 
 
+class SpecRevise(unittest.TestCase):
+    def resolve(self, case, **change):
+        c = ctx(case)
+        for k, v in change.items():
+            if k in ("item", "params", "config"):
+                c[k] = dict(c[k], **v)
+            else:
+                c[k] = v
+        return plan.resolve(c)
+
+    def test_an_automatic_round_runs_the_agent_and_pushes(self):
+        p = self.resolve("spec-revise-dispatched")
+        self.assertTrue(p["run"])
+        self.assertEqual(p["apply"], ["push-revision", "reply-review", "comment"])
+        self.assertEqual(p["output"], {"kind": "revision", "marker": "factory:spec-revise"})
+        self.assertIn('"replies"', p["agent"]["json_schema"])
+        self.assertEqual(p["rounds"], {"done": 1, "max": 3, "automatic": True})
+        self.assertIn("revision_feedback.md", p["prompt"])
+
+    def test_a_persons_review_only_relays(self):
+        p = self.resolve("spec-revise-reviewed")
+        self.assertEqual((p["run"], p["agent"], p["apply"]), (True, None, ["relay"]))
+        self.assertEqual(p["params"], {"source": "review"})
+
+    def test_reviews_that_dont_ask_for_changes_or_come_from_outsiders_are_ignored(self):
+        approved = dict(REVIEWED, review={"state": "approved", "author_association": "OWNER"})
+        self.assertFalse(self.resolve("spec-revise-reviewed", event=approved)["run"])
+        outsider = dict(REVIEWED, review={"state": "changes_requested", "author_association": "NONE"})
+        self.assertFalse(self.resolve("spec-revise-reviewed", event=outsider)["run"])
+
+    def test_round_limit_hands_off_and_a_person_can_override(self):
+        p = self.resolve("spec-revise-exhausted")
+        self.assertEqual((p["agent"], p["apply"], p["conditions"]), (None, ["hand-off"], ["exhausted"]))
+        self.assertEqual(self.resolve("spec-revise-reviewed", item={"revisions": 3})["apply"], ["hand-off"])
+        manual = self.resolve("spec-revise-exhausted", params={"source": "manual"})
+        self.assertEqual(manual["apply"], ["push-revision", "reply-review", "comment"])
+        more = self.resolve("spec-revise-exhausted", config={"stages": {"spec-revise": {"max_rounds": 5}}})
+        self.assertEqual(more["rounds"]["max"], 5)
+        self.assertNotIn("hand-off", more["apply"])
+
+    def test_skips(self):
+        cases = {
+            "flag": ({"config": {"features": {"off": ["spec-revise"]}}}, "flag spec-revise is off"),
+            "branch": ({"item": {"head_ref": "feat/x"}}, "doesn't start with spec/gh-"),
+            "fork": ({"item": {"same_repo": False}}, "another repository"),
+            "gate": ({"item": {"labels": ["factory:awaiting-approval"]}}, "a person has it"),
+            "autonomy": ({"config": {"autonomy": "off"}}, "autonomy is off"),
+            "closed": ({"item": {"state": "closed"}}, "isn't open"),
+        }
+        for name, (change, reason) in cases.items():
+            with self.subTest(name):
+                p = self.resolve("spec-revise-dispatched", **change)
+                self.assertFalse(p["run"])
+                self.assertIn(reason, p["reason"])
+
+    def test_a_persons_dispatch_passes_the_gate_and_autonomy_off(self):
+        for change in ({"item": {"labels": ["factory:awaiting-approval"]}}, {"config": {"autonomy": "off"}}):
+            self.assertTrue(self.resolve("spec-revise-dispatched", params={"source": "manual"}, **change)["run"])
+
+    def test_bad_source_is_refused(self):
+        with self.assertRaises(FactoryError):
+            self.resolve("spec-revise-dispatched", params={"source": "x; rm"})
+
+    def test_review_requests_a_revision_only_with_the_flag(self):
+        self.assertEqual(plan.resolve(ctx("review-spec-revise"))["apply"], ["publish-review", "request-revision"])
+        self.assertEqual(plan.resolve(ctx("review-small"))["apply"], ["publish-review"])
+
+    def test_max_rounds_config(self):
+        problems, _ = plan.validate_config({"stages": {"spec-revise": {"max_rounds": "3"}, "spec": {"max_rounds": 2}}},
+                                           load_pipeline(), load_features())
+        self.assertEqual(problems, ["stages.spec-revise.max_rounds must be a number", "stages.spec.max_rounds: spec has no revision rounds"])
+
+    def test_count_rounds_trusts_only_the_apply_jobs_comments(self):
+        bot, tag = {"login": "github-actions[bot]"}, "x\n<!-- factory:spec-revise -->\n"
+        comments = [{"user": bot, "body": tag}, {"user": {"login": "mallory"}, "body": tag},
+                    {"user": bot, "body": "no marker"}, {"user": bot, "body": tag}]
+        self.assertEqual(plan.count_rounds(comments, "factory:spec-revise"), 2)
+
+    def test_reviewed_stub_filters_in_the_workflow(self):
+        text = plan.stub_text(load_pipeline(), "spec-revise", "acme/factory", "v0.2")
+        self.assertIn("pull_request_review:\n    types: [submitted]", text)
+        self.assertIn("startsWith(github.event.pull_request.head.ref, 'spec/gh-')", text)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", text)
+        self.assertIn("source:", text)
+        self.assertIn("group: factory-spec-revise-${{ inputs.pr_number || github.event.pull_request.number }}", text)
+
+    def test_revision_apply_decisions(self):
+        pr_files = ["specs/gh-4-dark-mode/PRODUCT.md", "specs/gh-4-dark-mode/TECH.md", "README.md"]
+        dirs = apply.spec_dirs(pr_files)
+        self.assertEqual(dirs, ["specs/gh-4-dark-mode/"])
+        self.assertEqual(apply.revision_problems(["specs/gh-4-dark-mode/TECH.md", "specs/gh-4-dark-mode/notes.md"], dirs), [])
+        self.assertTrue(apply.revision_problems(["README.md"], dirs))
+        self.assertTrue(apply.revision_problems(["specs/gh-4-dark-mode-evil/PRODUCT.md"], dirs))
+        self.assertTrue(apply.revision_problems(["specs/x/PRODUCT.md"], []))
+
+    def test_replies_go_only_to_this_prs_comments_once(self):
+        got, problems = apply.replies_to_post(
+            [{"comment_id": 1, "body": "Fixed in TECH.md."}, {"comment_id": 1, "body": "again"},
+             {"comment_id": 99, "body": "elsewhere"}, {"comment_id": True, "body": "bool"}, {"comment_id": 2, "body": "  "}],
+            {1, 2})
+        self.assertEqual([cid for cid, _ in got], [1])
+        self.assertTrue(got[0][1].endswith(apply.REPLY_MARKER))
+        self.assertEqual(len(problems), 3)
+
+    def test_flagged_ops(self):
+        ops = ["a", {"op": "b", "feature": "f"}]
+        self.assertEqual(plan.flagged_ops(ops, {"f": True}), ["a", "b"])
+        self.assertEqual(plan.flagged_ops(ops, {}), ["a"])
+
+
 class Flags(unittest.TestCase):
     FEATURES = {"a": {"summary": "A.", "state": "preview"}, "b": {"summary": "B.", "state": "default"}}
 
@@ -249,7 +371,7 @@ class Updates(unittest.TestCase):
         c["config"] = {"features": {"preview": "all"}}
         c["factory"]["ref"] = "refs/heads/main"
         u = plan.resolve(c)["update"]
-        self.assertEqual((u["needed"], u["newer_line"], u["pending"]), (True, None, ["spec-auto-advance", "skill-sources", "session-archive"]))
+        self.assertEqual((u["needed"], u["newer_line"], u["pending"]), (True, None, ["spec-auto-advance", "skill-sources", "session-archive", "spec-revise"]))
         self.assertIn("(preview, on now through features.preview)", u["body"])
 
     def test_preview_flag_wording_follows_features_preview(self):

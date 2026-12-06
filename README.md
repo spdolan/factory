@@ -98,6 +98,7 @@ Other cost limits:
 - the improve-review loop runs weekly and skips the agent when there's no feedback
 - bet intake creates at most 3 issues per run
 - review skips drafts and release-please PRs
+- spec-revise runs at most 3 automatic rounds per specs PR (`stages.spec-revise.max_rounds`), then waits for a person
 
 Commits name the model that made them, for example `Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>`.
 
@@ -109,6 +110,7 @@ Commits name the model that made them, for example `Co-Authored-By: Claude Haiku
 | `triage` | Picks the state, size, risk and autonomy | Ported, extended |
 | `novelty-gate` | Decides build, differentiate, adopt or drop before any spec; writes `PRIOR_ART.md` | New |
 | `spec` | Novelty gate, then PRODUCT.md and TECH.md in a specs PR | Ported |
+| `spec-revise` | Revises a specs PR from the review that requested changes, and replies to each comment (`spec-revise` flag) | New |
 | `write-product-spec`, `write-tech-spec` | Spec content | Vendored from [warpdotdev/common-skills](https://github.com/warpdotdev/common-skills) and made generic |
 | `implementation` | Implements, validates, verifies, opens a PR | Ported |
 | `validate-against-specs` | Non-interactive spec-alignment report | New |
@@ -128,6 +130,7 @@ Each repository has one generated stub per stage in `.github/workflows/`, writte
 | `spec` | `ready-to-spec` added by a human, `factory:approved` on a `ready-to-spec` issue, or dispatch |
 | `implement` | `ready-to-implement` added by a human, `factory:approved` on a `ready-to-implement` issue, or dispatch |
 | `review` | PR opened or updated (`pull_request_target`, trusted-base checkout); dispatch |
+| `spec-revise` | `spec-revise` flag only. Review requests changes on a `spec/gh-*` PR (dispatched by review, or an owner's, member's or collaborator's review relayed to a dispatch); dispatch ([docs/spec-revise.md](docs/spec-revise.md)) |
 | `improve-review` | weekly; dispatch |
 | `bet-intake` | dispatch |
 | `dependency-bump` | `repository_dispatch` from a library release; dispatch |

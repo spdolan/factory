@@ -53,12 +53,14 @@
   "flag_sources": {
     "session-archive": "config.yml features.off",
     "skill-sources": "config.yml features.off",
-    "spec-auto-advance": "config.yml features.off"
+    "spec-auto-advance": "config.yml features.off",
+    "spec-revise": "config.yml features.off"
   },
   "flags": {
     "session-archive": false,
     "skill-sources": false,
-    "spec-auto-advance": false
+    "spec-auto-advance": false,
+    "spec-revise": false
   },
   "item": 7,
   "item_kind": "issue",

@@ -101,17 +101,24 @@ permissions_base:
 
 # Each stage:
 #   item:        issue | pr | none: what the stage works on
-#   triggers:    when it runs. event: item.opened | item.labeled | pr.changed | dispatch |
-#                schedule | repository_dispatch | call. A trigger may name `requires`
+#   triggers:    when it runs. event: item.opened | item.labeled | pr.changed | pr.reviewed |
+#                dispatch | schedule | repository_dispatch | call. A trigger may name `requires`
 #                (a state the item must have) and `runtime`.
+#   feature:     the flag that turns the stage on (features.yaml); off, the stage never runs
+#   eligible:    pr stages: open, draft, skip_head_prefixes, head_prefixes (the head branch must
+#                start with one), same_repo, and gate (skip an automatic run while the PR has
+#                gate.awaiting; a person's dispatch still runs)
 #   requires_state: dispatch fails unless the item has it
 #   agent:       tier, effort, tools (profiles or literal tools), max_turns, setup (run
 #                .github/factory/setup.sh first), bun (use FACTORY_BUN_PATH)
 #   when:        overrides applied in order, later wins: autonomous (item has gate.agent),
 #                risk (item has a never_if marker), small_change (PR at most
-#                small_change_lines changed lines, no markers), breaking (params.breaking)
-#   output:      structured (schema) | file | patch | none
-#   apply:       the apply job's operations, in order; only these may write
+#                small_change_lines changed lines, no markers), breaking (params.breaking),
+#                reviewed (a pull_request_review event), exhausted (an automatic run on a PR
+#                that already had max_rounds revision rounds)
+#   output:      structured (schema) | file | patch | revision (commits on the PR's own branch) | none
+#   apply:       the apply job's operations, in order; only these may write. An entry may be
+#                {op: <operation>, feature: <flag>}: the operation runs only while the flag is on
 #   timeout:     minutes for the agent job (the apply job gets 10)
 #   concurrency: rendered into the stub; `key` is an expression for the group suffix
 #   permissions: what the stub adds to permissions_base
@@ -186,10 +193,39 @@ stages:
     when:
       small_change: { tier: fast }
     output: { kind: file, file: review.json }
-    apply: [publish-review]
+    apply: [publish-review, { op: request-revision, feature: spec-revise }]
     timeout: 30
     concurrency: { key: "inputs.pr_number || github.event.pull_request.number", cancel: true }
-    permissions: { pull-requests: write }
+    permissions: { pull-requests: write, actions: write }   # actions: request-revision dispatches spec-revise
+
+  # A specs PR (the spec stage's spec/gh-<n>-* branch) gets changes requested: by the review
+  # stage (its request-revision operation dispatches this stage, since a review GITHUB_TOKEN
+  # posts starts no workflow) or by an owner, member or collaborator (pr.reviewed, which only
+  # relays: it dispatches this stage so the agent always runs from workflow_dispatch). The agent
+  # edits only the PR's spec files on its branch; apply pushes them (fast-forward only) and
+  # replies to each inline comment. Review then runs again on the push. After max_rounds
+  # automatic rounds the PR gets gate.awaiting and waits for a person, who can still dispatch.
+  spec-revise:
+    summary: Revise a specs PR's PRODUCT.md, TECH.md and PRIOR_ART.md from the review that requested changes.
+    item: pr
+    feature: spec-revise
+    triggers:
+      - { event: pr.reviewed, states: [changes_requested], authors: [OWNER, MEMBER, COLLABORATOR] }
+      - event: dispatch
+        inputs:
+          source: { description: "manual (a person: no round limit) or review (automatic)", default: manual }
+    eligible: { open: true, draft: false, head_prefixes: [spec/gh-], same_repo: true, gate: true }
+    skill: spec-revise
+    max_rounds: 3
+    agent: { tier: balanced, effort: medium, tools: [shell, read, edit, web], max_turns: 50 }
+    when:
+      reviewed: { agent: none, apply: [relay] }
+      exhausted: { agent: none, apply: [hand-off] }
+    output: { kind: revision, marker: "factory:spec-revise" }
+    apply: [push-revision, reply-review, comment]
+    timeout: 30
+    concurrency: { key: "inputs.pr_number || github.event.pull_request.number", cancel: false }
+    permissions: { contents: write, pull-requests: write, actions: write }
 
   bet-intake:
     summary: Draft up to 3 issues that move an open bet, then triage them.
