@@ -8,8 +8,10 @@ Keeps only feedback from trusted authors: the factory review agent (reviews sign
 as github-actions[bot], and their inline comments) and the repository's owners, members and
 collaborators. Everyone else's text is left out and counted. Reviews count when they were submitted
 after the last revision round (the apply job's round comment); inline threads count while the
-factory hasn't replied to them, or a trusted author answered after its reply. When there is nothing
-to act on, it writes --skip-file so the agent doesn't run.
+factory hasn't replied to them, or a trusted author answered after its reply. A reviewer whose latest
+verdict approves has nothing left to act on from before it, so those reviews and threads are skipped, and so
+are threads resolved on GitHub (--resolved: a JSON list of their first comments' ids). When there is
+nothing to act on, it writes --skip-file so the agent doesn't run.
 """
 
 from __future__ import annotations
@@ -46,10 +48,33 @@ def last_round(issue_comments: list) -> str:
     return max(times, default="")
 
 
-def collect(pr: dict, reviews: list, comments: list, issue_comments: list) -> dict:
+def approved_since(reviews: list) -> dict:
+    """{reviewer: when}, for reviewers whose latest verdict approves. A person's verdicts are APPROVED and CHANGES_REQUESTED
+    reviews; every review the factory review agent signs is a verdict, and only a rejection posts
+    CHANGES_REQUESTED (an approval the token may not give is posted as COMMENTED)."""
+    latest: dict[str, tuple[str, str]] = {}
+    for r in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
+        if is_bot_review(r):
+            latest[BOT] = (r.get("state") or "", r.get("submitted_at") or "")
+        elif login(r) != BOT and r.get("state") in ("APPROVED", "CHANGES_REQUESTED"):
+            latest[login(r)] = (r["state"], r.get("submitted_at") or "")
+    return {who: when for who, (state, when) in latest.items() if state != "CHANGES_REQUESTED"}
+
+
+def collect(pr: dict, reviews: list, comments: list, issue_comments: list, resolved=()) -> dict:
     since = last_round(issue_comments)
     bot_reviews = {r["id"] for r in reviews if is_bot_review(r)}
+    approved = approved_since(reviews)
+    resolved = set(resolved)
     left_out = 0
+
+    def reviewer(x: dict) -> str:
+        return BOT if is_bot_review(x) or x.get("pull_request_review_id") in bot_reviews else login(x)
+
+    def superseded(x: dict) -> bool:
+        """Given before its reviewer's latest approval."""
+        when = approved.get(reviewer(x))
+        return when is not None and (x.get("submitted_at") or x.get("created_at") or "") < when
 
     picked_reviews = []
     for r in sorted(reviews, key=lambda r: r.get("submitted_at") or ""):
@@ -58,7 +83,7 @@ def collect(pr: dict, reviews: list, comments: list, issue_comments: list) -> di
         if not trusted_review(r):
             left_out += 1
             continue
-        if (r.get("body") or "").strip():
+        if (r.get("body") or "").strip() and not superseded(r):
             picked_reviews.append(r)
 
     def trusted_comment(c: dict) -> bool:
@@ -73,6 +98,8 @@ def collect(pr: dict, reviews: list, comments: list, issue_comments: list) -> di
     for root in sorted(roots, key=lambda c: c.get("created_at") or ""):
         if not trusted_comment(root):
             left_out += 1
+            continue
+        if root["id"] in resolved or superseded(root):
             continue
         thread, ours = [], ""
         for c in replies.get(root["id"], []):
@@ -131,6 +158,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for name in ("pr-meta", "reviews", "comments", "issue-comments", "out"):
         ap.add_argument(f"--{name}", required=True)
+    ap.add_argument("--resolved", help="JSON list of the first comment ids of resolved review threads")
     ap.add_argument("--skip-file")
     a = ap.parse_args()
 
@@ -138,7 +166,7 @@ def main() -> int:
         return json.loads(Path(path).read_text(encoding="utf-8"))
 
     pr = load(a.pr_meta)
-    got = collect(pr, load(a.reviews), load(a.comments), load(a.issue_comments))
+    got = collect(pr, load(a.reviews), load(a.comments), load(a.issue_comments), load(a.resolved) if a.resolved else ())
     Path(a.out).write_text(render(pr, got), encoding="utf-8")
     print(f"reviews={len(got['reviews'])} open_threads={len(got['threads'])} left_out={got['left_out']}")
     if not got["actionable"] and a.skip_file:
