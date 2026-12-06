@@ -27,9 +27,12 @@ from common import FACTORY_ROOT, FactoryError, load_features, load_pipeline, loa
 
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 RUNTIMES = ["actions", "local"]
-CONDITIONS = ["autonomous", "risk", "small_change", "breaking"]
+CONDITIONS = ["autonomous", "risk", "small_change", "breaking", "reviewed", "exhausted"]
 APPLY_OPS = ["set-state", "add-markers", "route", "comment", "open-pr", "publish-review", "create-items",
-             "open-breaking-issue", "notify-consumers", "clear-gate", "open-update-issue"]
+             "open-breaking-issue", "notify-consumers", "clear-gate", "open-update-issue",
+             "request-revision", "relay", "hand-off", "push-revision", "reply-review"]
+# The account GITHUB_TOKEN writes as: the apply job's comments, and the review stage's reviews.
+ACTIONS_BOT = "github-actions[bot]"
 SECRETS = ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "FACTORY_GITHUB_TOKEN", "FACTORY_READ_TOKEN", "FACTORY_SKILLS_TOKEN", "FACTORY_ARCHIVE_KEY"]
 PERMISSION_ORDER = ["contents", "issues", "pull-requests", "packages", "actions", "id-token"]
 SAFE = re.compile(r"^[A-Za-z0-9._:/@+-]+$")
@@ -74,6 +77,17 @@ def stub_body(pipeline: dict, name: str, uses: str, ref: str) -> str:
         ev = trig["event"]
         if ev == "pr.changed":
             out += ["  pull_request_target:", f"    types: [{', '.join(trig['types'])}]"]
+        elif ev == "pr.reviewed":
+            out += ["  pull_request_review:", "    types: [submitted]"]
+            cond = [f"contains(fromJSON('{json.dumps(trig['states'])}'), github.event.review.state)",
+                    f"contains(fromJSON('{json.dumps(trig['authors'])}'), github.event.review.author_association)"]
+            e = st.get("eligible") or {}
+            if e.get("same_repo"):
+                cond.append("github.event.pull_request.head.repo.full_name == github.repository")
+            if e.get("head_prefixes"):
+                cond.append("(" + " || ".join(f"startsWith(github.event.pull_request.head.ref, '{x}')"
+                                              for x in e["head_prefixes"]) + ")")
+            ifs.append("github.event_name != 'pull_request_review' || (" + " && ".join(cond) + ")")
         elif ev == "schedule":
             out += ["  schedule:", f"    - cron: {q(trig['cron'])}"]
         elif ev == "repository_dispatch":
@@ -242,8 +256,10 @@ def validate_config(cfg, pipeline: dict, features: dict) -> tuple[list[str], lis
                     p.append(f"{where} must be one of {', '.join(RUNTIMES)}")
                 elif v == "local" and "runtime" not in pipeline["stages"][name]:
                     p.append(f"{where}: {name} can't run locally")
-            elif k == "small_change_lines" and not (isinstance(v, int) and v >= 0):
+            elif k in ("small_change_lines", "max_rounds") and not (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
                 p.append(f"{where} must be a number")
+            elif k == "max_rounds" and "max_rounds" not in pipeline["stages"][name]:
+                p.append(f"{where}: {name} has no revision rounds")
             elif k == "when":
                 for cond, o in (v or {}).items():
                     if cond not in (pipeline["stages"][name].get("when") or {}):
@@ -251,7 +267,7 @@ def validate_config(cfg, pipeline: dict, features: dict) -> tuple[list[str], lis
                     for ok, ov in (o or {}).items():
                         if ok not in ("tier", "model", "effort"):
                             p.append(f"{where}.{cond}.{ok}: only tier, model and effort")
-            elif k not in ("tier", "model", "effort", "enabled", "runtime", "small_change_lines", "when"):
+            elif k not in ("tier", "model", "effort", "enabled", "runtime", "small_change_lines", "max_rounds", "when"):
                 p.append(f"unknown key '{where}'")
     sess = cfg.get("sessions") or {}
     if not isinstance(sess, dict):
@@ -386,6 +402,13 @@ def match_trigger(st: dict, event_name: str, event: dict, params: dict, item_lab
         if ev == "pr.changed" and event_name in ("pull_request_target", "pull_request") and \
                 event.get("action") in trig["types"]:
             return trig, f"pull request {event.get('action')}"
+        if ev == "pr.reviewed" and event_name == "pull_request_review" and event.get("action") == "submitted":
+            review = event.get("review") or {}
+            if review.get("state") not in trig["states"]:
+                return None, f"review {review.get('state')}, not {'/'.join(trig['states'])}"
+            if review.get("author_association") not in trig["authors"]:
+                return None, f"reviewed by {review.get('author_association')}, not {'/'.join(trig['authors'])}"
+            return trig, f"review {review.get('state')}"
         if ev == "schedule" and event_name == "schedule":
             return trig, "schedule"
         if ev == "repository_dispatch" and event_name == "repository_dispatch" and event.get("action") == trig["type"]:
@@ -416,6 +439,11 @@ def stage_params(name: str, st: dict, event_name: str, event: dict, params: dict
         if not hours.isdigit():
             raise FactoryError(f"bad since_hours {hours!r}")
         return {"since_hours": hours}
+    if name == "spec-revise":
+        source = str(params.get("source") or "manual") if event_name == "workflow_dispatch" else "review"
+        if source not in ("manual", "review"):
+            raise FactoryError(f"bad source {source!r}: manual or review")
+        return {"source": source}
     if name == "notify-consumers":
         out = {"tag": str(params.get("tag", "")), "package": str(params.get("package", ""))}
         if not re.match(r"^[A-Za-z0-9_./-]+$", out["tag"]) or not re.match(r"^(@[a-z0-9_.-]+/)?[A-Za-z0-9_.-]+$", out["package"]):
@@ -484,6 +512,9 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
 
     trig, why = match_trigger(st, ctx["event_name"], ctx.get("event") or {}, ctx.get("params") or {}, labels, variables)
     plan["trigger"] = why
+    # A person's dispatch, rather than an event or another stage: it bypasses the PR gate,
+    # autonomy off and the revision round limit.
+    automatic = ctx["event_name"] != "workflow_dispatch" or (ctx.get("params") or {}).get("source") == "review"
     skip = None
     if trig is None:
         skip = why
@@ -503,8 +534,16 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
             skip = "the pull request is a draft"
         elif any((item.get("head_ref") or "").startswith(p) for p in e.get("skip_head_prefixes", [])):
             skip = f"head branch {item.get('head_ref')} is skipped"
+        elif e.get("head_prefixes") and not any((item.get("head_ref") or "").startswith(p) for p in e["head_prefixes"]):
+            skip = f"head branch {item.get('head_ref')} doesn't start with {' or '.join(e['head_prefixes'])}"
+        elif e.get("same_repo") and item.get("same_repo") is False:
+            skip = "the pull request's branch is in another repository"
+        elif e.get("gate") and automatic and pipeline["gate"]["awaiting"] in labels:
+            skip = f"the pull request has {pipeline['gate']['awaiting']}: a person has it (dispatch the stage to run anyway)"
     elif st.get("requires_file") and not (ctx.get("files") or {}).get(st["requires_file"]):
         skip = f"no {st['requires_file']} in this repository; run the {st.get('skill')} skill locally first"
+    if skip is None and "max_rounds" in st and automatic and settings["autonomy"] == "off":
+        skip = "autonomy is off: nothing revises automatically (dispatch the stage to run anyway)"
     params = stage_params(name, st, ctx["event_name"], ctx.get("event") or {}, ctx.get("params") or {}, server) if skip is None else {}
     plan["params"] = params
 
@@ -527,11 +566,14 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
         "risk": bool(never & set(labels)),
         "small_change": bool(item) and item.get("changed_lines", 10**9) <= small_lines and not set(labels) & set(pipeline["markers"]),
         "breaking": params.get("breaking") == "true",
+        "reviewed": ctx["event_name"] == "pull_request_review",
+        "exhausted": "max_rounds" in st and automatic and
+                     int(item.get("revisions", 0)) >= int(scfg.get("max_rounds", st.get("max_rounds", 0))),
     }
     tiers = dict(pipeline["tiers"])
     tiers.update(settings.get("tiers") or {})
     agent = None if st.get("agent") == "none" else dict(st["agent"])
-    apply_ops = list(st["apply"])
+    apply_ops = flagged_ops(st["apply"], flags)
     conds = []
     if agent is not None:
         for key, label in (("tier", "tier"), ("effort", "effort")):
@@ -548,7 +590,7 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
         if over.get("agent") == "none":
             agent = None
         if "apply" in over:
-            apply_ops = list(over["apply"])
+            apply_ops = flagged_ops(over["apply"], flags)
         if agent is None:
             continue
         cc = ((scfg.get("when") or {}).get(cond) or {})
@@ -563,6 +605,9 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
             agent["effort"] = cc["effort"]
             src["agent.effort"] = sources.get(f"stages.{name}.when.{cond}.effort") + f" (when.{cond})"
     plan["conditions"] = conds
+    if "max_rounds" in st:
+        plan["rounds"] = {"done": int(item.get("revisions", 0)),
+                          "max": int(scfg.get("max_rounds", st["max_rounds"])), "automatic": automatic}
 
     verify = bool(settings.get("verify"))
     src["verify"] = sources.get("verify")
@@ -570,7 +615,8 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
     if agent is not None:
         tools, mcp = expand_tools(pipeline, agent["tools"], verify and "browser" in agent["tools"], runtime)
         model = model_for(agent["tier"], tiers)
-        schema_path = st["output"].get("schema") or ("stages/_output/patch.schema.json" if out_kind == "patch" else "")
+        default_schema = f"stages/_output/{out_kind}.schema.json"
+        schema_path = st["output"].get("schema") or (default_schema if (root / default_schema).exists() else "")
         schema = json.dumps(json.loads((root / schema_path).read_text()), separators=(",", ":")) if schema_path else ""
         plan["agent"] = {"skill": st["skill"], "tier": agent["tier"] if agent["tier"] in tiers else "",
                          "model": model, "effort": agent["effort"], "max_turns": agent["max_turns"],
@@ -648,6 +694,26 @@ def resolve(ctx: dict, root: Path = FACTORY_ROOT) -> dict:
     plan["flag_sources"] = flag_why
     plan["run"], plan["reason"] = (skip is None), (skip or why)
     return plan
+
+
+def flagged_ops(ops: list, flags: dict) -> list:
+    """Apply operations, without the {op, feature} entries whose flag is off."""
+    out = []
+    for op in ops:
+        if isinstance(op, dict):
+            if flags.get(op["feature"]):
+                out.append(op["op"])
+        else:
+            out.append(op)
+    return out
+
+
+def count_rounds(comments: list, marker: str) -> int:
+    """Revision rounds on a PR: the apply job's own comments (as ACTIONS_BOT) that carry the marker.
+    Nobody else's comment counts, so nobody can reset or spend the limit by commenting."""
+    tag = f"<!-- {marker} -->"
+    return sum(1 for c in comments if isinstance(c, dict) and (c.get("user") or {}).get("login") == ACTIONS_BOT
+               and tag in (c.get("body") or ""))
 
 
 def tools_note(tools: list[str]) -> str:
@@ -801,6 +867,10 @@ def gather(env: dict) -> dict:  # pragma: no cover - talks to GitHub; exercised 
             item = {"number": pr["number"], "labels": [x["name"] for x in pr["labels"]], "state": pr["state"],
                     "draft": pr["draft"], "head_ref": pr["head"]["ref"], "base_sha": pr["base"]["sha"],
                     "head_sha": pr["head"]["sha"], "changed_lines": pr["additions"] + pr["deletions"]}
+            if "max_rounds" in st:
+                item["same_repo"] = ((pr["head"].get("repo") or {}).get("full_name") or "").lower() == repo.lower()
+                comments = gh_json("api", "--paginate", "--slurp", f"repos/{repo}/issues/{int(n)}/comments?per_page=100") or []
+                item["revisions"] = count_rounds([c for page in comments for c in page], st["output"]["marker"])
     private = (event.get("repository") or {}).get("private")
     if private is None:
         private = gh("api", f"repos/{repo}", "--jq", ".private", check=False).strip() == "true"

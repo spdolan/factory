@@ -1,0 +1,98 @@
+{
+  "agent": null,
+  "apply": [
+    "relay"
+  ],
+  "autonomy": {
+    "never_if": [
+      "invariant-risk"
+    ],
+    "next_stage": {
+      "ready-to-implement": "implement",
+      "ready-to-spec": "spec"
+    },
+    "policy": "standard",
+    "rules": [
+      {
+        "size": [
+          "small"
+        ],
+        "state": "ready-to-implement"
+      },
+      {
+        "size": [
+          "small"
+        ],
+        "state": "ready-to-spec"
+      }
+    ]
+  },
+  "claude_args": "",
+  "conditions": [
+    "reviewed"
+  ],
+  "dry_run": false,
+  "factory": {
+    "ref": "refs/tags/v0.2",
+    "release": "v0.2.0",
+    "repo": "acme/factory",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  "flag_sources": {
+    "session-archive": "config.yml features.off",
+    "skill-sources": "config.yml features.off",
+    "spec-auto-advance": "config.yml features.off",
+    "spec-revise": "config.yml features.on"
+  },
+  "flags": {
+    "session-archive": false,
+    "skill-sources": false,
+    "spec-auto-advance": false,
+    "spec-revise": true
+  },
+  "item": 5,
+  "item_kind": "pr",
+  "output": {
+    "kind": "none",
+    "marker": "factory:spec-revise"
+  },
+  "params": {
+    "source": "review"
+  },
+  "pr": {
+    "base_sha": "1111111111111111111111111111111111111111",
+    "head_sha": "2222222222222222222222222222222222222222"
+  },
+  "prompt": "",
+  "reason": "review changes_requested",
+  "rounds": {
+    "automatic": true,
+    "done": 1,
+    "max": 3
+  },
+  "run": true,
+  "runtime": "actions",
+  "sessions": {
+    "archive": "",
+    "encrypt": false,
+    "reason": "flag session-archive is off"
+  },
+  "settle_seconds": 0,
+  "sources": {
+    "agent.effort": "pipeline.yaml",
+    "agent.tier": "pipeline.yaml",
+    "autonomy": "factory default",
+    "runtime": "pipeline.yaml",
+    "verify": "factory default"
+  },
+  "stage": "spec-revise",
+  "timeout": 30,
+  "trigger": "review changes_requested",
+  "update": {
+    "body": "",
+    "current": "v0.2",
+    "needed": false,
+    "newer_line": null,
+    "pending": []
+  }
+}

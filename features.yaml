@@ -31,3 +31,10 @@ session-archive:
   state: preview
   added: 0.2.0
   cost: repository storage in the archive; no model calls
+
+spec-revise:
+  summary: When a specs PR gets changes requested (by the review stage, or by an owner, member or collaborator), an agent revises its PRODUCT.md, TECH.md and PRIOR_ART.md on the PR's branch and replies to each comment, for up to stages.spec-revise.max_rounds (3) automatic rounds per PR, then hands the PR to a person with factory:awaiting-approval. Needs `factory update` for the factory-spec-revise.yml stub.
+  stages: [spec-revise, review]
+  state: preview
+  added: 0.2.3
+  cost: one spec-revise run (balanced tier) per review that requests changes on a specs PR, at most 3 automatic rounds per PR, plus the review run each revision push starts
