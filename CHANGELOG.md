@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3](https://github.com/spdolan/factory/compare/v0.2.2...v0.2.3) (2026-12-06)
+
+
+### Features
+
+* **spec-revise:** revise a specs PR from the review that requested changes ([#46](https://github.com/spdolan/factory/issues/46)) ([3164eeb](https://github.com/spdolan/factory/commit/3164eeb658e5b4371d082df1e1030be753510896))
+
 ## [0.2.2](https://github.com/spdolan/factory/compare/v0.2.1...v0.2.2) (2026-11-10)
 
 
