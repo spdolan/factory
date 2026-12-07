@@ -2,6 +2,8 @@
 
 The stub answers `gh repo list` and `gh secret list` from files, logs every call's arguments to
 calls.log, and writes the value piped to `gh secret set` to set.log as "NAME REPO VALUE". The values are fake.
+The token-check preflight's `gh api repos/…` calls are answered from the `reach` file (repositories the
+fake FACTORY_GITHUB_TOKEN reaches); every repository here is private, so a 404 means out of reach.
 
 Run: python3 -m unittest discover -s runner/tests
 """
@@ -26,6 +28,10 @@ case "$1 $2" in
     if grep -qxF -- "$repo" "$STUB_DIR/unlistable" 2>/dev/null; then exit 1; fi
     cat "$STUB_DIR/secrets/${repo//\//__}" 2>/dev/null || true ;;
   "secret set") echo "$3 $5 $(cat)" >> "$STUB_DIR/set.log" ;;
+  "api repos/"*)
+    case "$2" in */contents/*) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;; esac
+    [ "${GH_TOKEN:-}" = fake-github ] || { echo "token check without the token" >&2; exit 1; }
+    if grep -qxF -- "${2#repos/}" "$STUB_DIR/reach"; then echo true; else echo "gh: Not Found (HTTP 404)" >&2; exit 1; fi ;;
   *) echo "unexpected gh call: $*" >&2; exit 1 ;;
 esac
 '''
@@ -48,6 +54,7 @@ class RotateSecretsTest(unittest.TestCase):
         self.have("me/partial", "FACTORY_GITHUB_TOKEN")
         self.have("me/new")
         (self.dir / "repos").write_text("me/old\nme/new\nme/partial\nme/factory\n")
+        (self.dir / "reach").write_text("me/old\nme/new\nme/partial\n")
 
     def have(self, repo, *names):
         (self.dir / "secrets" / repo.replace("/", "__")).write_text("".join(n + "\n" for n in names))
@@ -161,6 +168,36 @@ class RotateSecretsTest(unittest.TestCase):
         self.assertIn("can't list the secrets of me/new", out.stderr)
         self.assertEqual(self.sets(), ["CLAUDE_CODE_OAUTH_TOKEN me/partial fake-claude"])
         self.assertIn("1 failed", out.stdout)
+
+    def test_preflight_checks_the_token_first(self):
+        out = self.run_cli()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("ok       me/new", out.stdout)
+        self.assertIn("ok       can't reach the factory me/factory", out.stdout)
+        self.assertNotIn("warning", out.stderr)
+        self.assertLess(out.stdout.index("ok       me/new"), out.stdout.index("set      CLAUDE_CODE_OAUTH_TOKEN"))
+
+    def test_preflight_warns_about_unreachable_repositories_and_still_sets(self):
+        (self.dir / "reach").write_text("me/old\nme/partial\n")
+        out = self.run_cli()
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("MISSING  me/new: not in the token's repository access", out.stdout)
+        self.assertIn("https://github.com/settings/personal-access-tokens", out.stdout)
+        self.assertIn("warning  FACTORY_GITHUB_TOKEN has 1 problem(s)", out.stderr)
+        self.assertIn("FACTORY_GITHUB_TOKEN me/new fake-github", self.sets())
+
+    def test_preflight_runs_with_dry_run_and_sets_nothing(self):
+        (self.dir / "reach").write_text("me/old\nme/partial\n")
+        out = self.run_cli("--dry-run")
+        self.assertIn("MISSING  me/new", out.stdout)
+        self.assertIn("still listed", out.stderr)
+        self.assertEqual(self.sets(), [])
+
+    def test_no_preflight_without_the_github_token(self):
+        out = self.run_cli(env={"CLAUDE_CODE_OAUTH_TOKEN": "fake-claude"})
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(self.calls("api repos/"), [])
+        self.assertNotIn("Checking FACTORY_GITHUB_TOKEN", out.stdout)
 
     def test_needs_an_exported_secret(self):
         out = self.run_cli(env={})
