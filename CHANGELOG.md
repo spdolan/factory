@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.4](https://github.com/spdolan/factory/compare/v0.2.3...v0.2.4) (2026-12-07)
+
+
+### Features
+
+* **cli:** token-check verifies FACTORY_GITHUB_TOKEN's repository access; rotate-secrets runs it first ([#45](https://github.com/spdolan/factory/issues/45)) ([add4ba6](https://github.com/spdolan/factory/commit/add4ba6416692dc70e2143e3e29fc04ec026b181))
+
 ## [0.2.3](https://github.com/spdolan/factory/compare/v0.2.2...v0.2.3) (2026-12-06)
 
 
